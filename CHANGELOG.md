@@ -1,3 +1,9 @@
+## 0.9.0
+
+* Updated delta-trace-db to 0.9.0. The code of the example has not changed.
+* The results of some conditions changed in delta-trace-db 0.9.0. The queries saved after the latest backup are executed
+  again at startup, so if you allow `update` or `delete` queries, make a backup with the old version just before updating.
+
 ## 0.8.1
 
 * Updated delta-trace-db to 0.8.1, and updated the other dependencies.
