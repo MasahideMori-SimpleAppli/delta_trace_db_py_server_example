@@ -1,3 +1,19 @@
+## 0.8.1
+
+* Updated delta-trace-db to 0.8.1, and updated the other dependencies.
+* app.py now backs up the DB daily, the same as app_ja.py. Previously the 10-second test backup was enabled.
+* The DB is now restored at startup from the latest backup and the queries saved after it.
+* Backups now run on the event loop, so that no query is missed between a backup and the saved queries.
+* Files are written to a temporary file and renamed, so that a crash does not leave a broken file.
+* Queries are written to the log before they are executed, so that the DB is not changed if the log cannot be saved.
+* Queries that cannot be saved or returned (invalid characters, NaN, items that are not a dict) are rejected with 400.
+* Only the latest 10000 rejected or failed queries are kept.
+* Invalid requests now return a 4xx error instead of 500, and permissions are checked before the query is executed.
+* Added pydantic models for the request and the response. The request now needs the header
+  `Content-Type: application/json`.
+* CORS: credentials are no longer allowed together with all origins.
+* README: added how to create the certificate for localhost.
+
 ## 0.0.19
 
 * initial release. The version number is standardized for compatibility with versions in other languages.

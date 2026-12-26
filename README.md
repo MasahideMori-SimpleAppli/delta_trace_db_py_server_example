@@ -7,12 +7,55 @@ This is a sample server implementation using the Python version of DeltaTraceDB.
 
 ## Usage
 
+Python 3.12 or later is required.
+
 ### Installing dependencies
-pip install -U -r requirements.txt  
-(with upgrade flag)
+
+```
+python -m venv .venv
+source .venv/bin/activate
+pip install -U -r requirements.txt
+```
+
+On Windows, use `.venv\Scripts\activate` instead of `source .venv/bin/activate`.
+
+### Creating a certificate for localhost
+
+The sample uses HTTPS. Create a self-signed certificate for development in this folder:
+
+```
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 -keyout localhost.key -out localhost.crt -subj "/CN=localhost" -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
+```
+
+Do not use this certificate in production, and do not commit the key.
 
 ### Run code
+
+```
 python app.py
+```
+
+Queries are accepted by POST at `https://127.0.0.1:8000/backend`. Send them with the header `Content-Type: application/json`.
+The API documentation is at `https://127.0.0.1:8000/docs`.
+
+### Saved files and restoring
+
+* `backups`: the whole DB, saved daily. The latest 7 files are kept.
+* `success_query`: all successful queries. They are not deleted automatically.
+* `error_query`: rejected or failed queries. The latest 10000 files are kept.
+* `logs`: error logs of DeltaTraceDB.
+
+At startup, the DB is restored from the latest backup and the queries saved after it.
+If a saved query fails, the server does not start, so that wrong data is not used.
+To start with an empty DB, move `backups` and `success_query` to another place.
+
+### Before using this in production
+
+This is a minimal sample. The parts to change are marked with TODO in the code. In particular:
+
+* Authenticate the user, and set the permissions for each user on the server.
+* Limit the size of requests, for example with a reverse proxy.
+* List only your front-end origins in the CORS settings.
 
 ## Support
 
