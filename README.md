@@ -49,6 +49,21 @@ At startup, the DB is restored from the latest backup and the queries saved afte
 If a saved query fails, the server does not start, so that wrong data is not used.
 To start with an empty DB, move `backups` and `success_query` to another place.
 
+### Updating DeltaTraceDB
+
+The results of some queries can change in a new version of DeltaTraceDB. If such a query is executed again at startup,
+the server may not start. To avoid this, make a backup with the old version just before updating:
+
+1. Stop the server.
+2. Before updating the dependencies, run the following in this folder. It restores the DB with the old version and
+   saves a backup.
+
+   ```
+   python -c "import app; app.save_json_file(app._restore_db().to_dict(), folder='backups', prefix='backup', exp='.dtdb')"
+   ```
+
+3. Run `pip install -U -r requirements.txt`, and start the server.
+
 ### Before using this in production
 
 This is a minimal sample. The parts to change are marked with TODO in the code. In particular:

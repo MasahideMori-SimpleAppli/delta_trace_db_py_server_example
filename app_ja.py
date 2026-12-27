@@ -8,7 +8,8 @@ from typing import Any, Literal
 
 import uvicorn
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from delta_trace_db import DeltaTraceDatabase, Permission, EnumQueryType, Query, TransactionQuery, UtilQuery
+from delta_trace_db import (AndNode, DeltaTraceDatabase, EnumQueryType, FieldMatchesRegex, NotNode, OrNode, Permission,
+                            Query, QueryNode, TransactionQuery, UtilQuery)
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, RootModel
@@ -117,16 +118,34 @@ def _is_permitted(query: Query | TransactionQuery, collection_permissions: dict[
     return all(UtilQuery.check_permissions(q, collection_permissions=collection_permissions) for q in queries)
 
 
+def _contains_regex(node: QueryNode | None) -> bool:
+    """
+    条件に FieldMatchesRegex が含まれているかを確認します。
+
+    Args:
+        node: クエリの条件
+    Returns:
+        FieldMatchesRegex が含まれていれば True
+    """
+    if isinstance(node, (AndNode, OrNode)):
+        return any(_contains_regex(c) for c in node.conditions)
+    if isinstance(node, NotNode):
+        return _contains_regex(node.condition)
+    return isinstance(node, FieldMatchesRegex)
+
+
 def _check_query(query_json: dict[str, Any], query: Query | TransactionQuery) -> None:
     """
     クエリを、実行後にファイルへ保存でき、レスポンスとして返せるかを確認します。
     これがないと、保存できないクエリがDBを変更し、以後のバックアップも失敗します。
+    正規表現を含むクエリも拒否します。
 
     Args:
         query_json: クエリの JSON 辞書
         query: query_json から復元したクエリ
     Raises:
-        ValueError: 不正な文字、NaN、Infinity、または辞書ではない要素が含まれている場合
+        ValueError: 不正な文字、to_dict で変換されていない NaN や Infinity、辞書ではない要素、
+            または正規表現が含まれている場合
         RecursionError: ネストが深すぎる場合
     """
     json.dumps(query_json, ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -134,6 +153,10 @@ def _check_query(query_json: dict[str, Any], query: Query | TransactionQuery) ->
     for q in queries:
         if q.add_data is not None and not (isinstance(q.add_data, list) and all(isinstance(i, dict) for i in q.add_data)):
             raise ValueError("addData must be a list of dicts.")
+        # TODO (a+)+$ のような正規表現は、サーバーを長時間止めることがあります。
+        #  すべての利用者を信頼できる場合にだけ、この確認を外してください。
+        if _contains_regex(q.query_node):
+            raise ValueError("FieldMatchesRegex is not allowed.")
 
 
 @app.post("/backend", response_model=QueryResultResponse | TransactionQueryResultResponse)
@@ -155,6 +178,8 @@ async def backend_db(body: QueryRequest) -> dict[str, Any]:
     # TODO キーはコレクション名です。書かれていないコレクションへのアクセスは拒否されます。
     # TODO 例えば以下のパーミッションでは、usersへはadd, getAll, searchでアクセスできますが、
     #  clear等は使えず、users2などのコレクションにもアクセスできません。
+    # TODO update、delete、renameField、mask の権限では、コレクションの中身を読むこともできます。
+    #  読んでもよい利用者にだけ許可してください。
     collection_permissions = {"users": Permission([EnumQueryType.add, EnumQueryType.getAll, EnumQueryType.search])}
 
     # 検証が問題なければ、JSONからクエリクラスを復元します。

@@ -8,7 +8,8 @@ from typing import Any, Literal
 
 import uvicorn
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from delta_trace_db import DeltaTraceDatabase, Permission, EnumQueryType, Query, TransactionQuery, UtilQuery
+from delta_trace_db import (AndNode, DeltaTraceDatabase, EnumQueryType, FieldMatchesRegex, NotNode, OrNode, Permission,
+                            Query, QueryNode, TransactionQuery, UtilQuery)
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, RootModel
@@ -117,16 +118,34 @@ def _is_permitted(query: Query | TransactionQuery, collection_permissions: dict[
     return all(UtilQuery.check_permissions(q, collection_permissions=collection_permissions) for q in queries)
 
 
+def _contains_regex(node: QueryNode | None) -> bool:
+    """
+    Check whether a condition contains FieldMatchesRegex.
+
+    Args:
+        node: the condition of the query
+    Returns:
+        True if it contains FieldMatchesRegex
+    """
+    if isinstance(node, (AndNode, OrNode)):
+        return any(_contains_regex(c) for c in node.conditions)
+    if isinstance(node, NotNode):
+        return _contains_regex(node.condition)
+    return isinstance(node, FieldMatchesRegex)
+
+
 def _check_query(query_json: dict[str, Any], query: Query | TransactionQuery) -> None:
     """
     Check that the query can be saved as a file and returned as a response after it is executed.
     Without this, a query that cannot be saved changes the DB, and the later backups also fail.
+    Queries that contain a regular expression are also rejected.
 
     Args:
         query_json: the JSON dict of the query
         query: the query restored from query_json
     Raises:
-        ValueError: if the query has an invalid character, NaN or Infinity, or an item that is not a dict
+        ValueError: if the query has an invalid character, NaN or Infinity that was not converted by to_dict,
+            an item that is not a dict, or a regular expression
         RecursionError: if the query is nested too deeply
     """
     json.dumps(query_json, ensure_ascii=False, allow_nan=False).encode("utf-8")
@@ -134,6 +153,10 @@ def _check_query(query_json: dict[str, Any], query: Query | TransactionQuery) ->
     for q in queries:
         if q.add_data is not None and not (isinstance(q.add_data, list) and all(isinstance(i, dict) for i in q.add_data)):
             raise ValueError("addData must be a list of dicts.")
+        # TODO A regular expression such as (a+)+$ can block the server for a long time.
+        #  Remove this check only if all the users are trusted.
+        if _contains_regex(q.query_node):
+            raise ValueError("FieldMatchesRegex is not allowed.")
 
 
 @app.post("/backend", response_model=QueryResultResponse | TransactionQueryResultResponse)
@@ -155,6 +178,8 @@ async def backend_db(body: QueryRequest) -> dict[str, Any]:
     # TODO The key is the collection name. Access to collections that are not listed is denied.
     # TODO For example, with the following permissions, access to "users" with add, getAll or search is allowed,
     #  but clear cannot be used, and access to collections like "users2" is denied.
+    # TODO The permissions of update, delete, renameField and mask also allow reading the collection.
+    #  Allow them only for users who are allowed to read it.
     collection_permissions = {"users": Permission([EnumQueryType.add, EnumQueryType.getAll, EnumQueryType.search])}
 
     # If verification is fine, restore the query class from the JSON.

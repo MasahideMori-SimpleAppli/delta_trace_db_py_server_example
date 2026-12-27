@@ -1,3 +1,13 @@
+## 0.10.0
+
+* Updated delta-trace-db to 0.10.0.
+* The results of some queries changed in delta-trace-db 0.10.0, so the server may not start if they are executed again.
+  Make a backup with the old version just before updating. The steps were added to the README.
+* Queries that contain `FieldMatchesRegex` are now rejected with 400, because a regular expression can block the server
+  for a long time.
+* `NaN` and `Infinity` can now be saved if they are converted by `toDict` / `to_dict` of delta-trace-db 0.10.0 or later.
+* Added a comment that the permissions of `update`, `delete`, `renameField` and `mask` also allow reading.
+
 ## 0.9.0
 
 * Updated delta-trace-db to 0.9.0. The code of the example has not changed.
