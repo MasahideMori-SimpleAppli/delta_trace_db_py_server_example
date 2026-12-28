@@ -41,7 +41,8 @@ The API documentation is at `https://127.0.0.1:8000/docs`.
 ### Saved files and restoring
 
 * `backups`: the whole DB, saved daily. The latest 7 files are kept.
-* `success_query`: all successful queries. They are not deleted automatically.
+* `success_query`: all successful queries. They are not deleted automatically. `DryRunQuery` is not saved, because it
+  does not change the DB.
 * `error_query`: rejected or failed queries. The latest 10000 files are kept.
 * `logs`: error logs of DeltaTraceDB.
 

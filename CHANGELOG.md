@@ -1,3 +1,13 @@
+## 0.11.0
+
+* Updated delta-trace-db to 0.11.0.
+* `DryRunQuery` is now accepted. It does not change the DB, so it is not saved in `success_query`.
+* The 400 response now contains the reason, e.g. `"serch" cannot be used. Did you mean "search"?`, so that the sender
+  (e.g. an AI) can correct the query.
+* Unknown keys in a query are now reported if `withWarnings` is true.
+* Saved `getSchema` and `searchText` queries are skipped when the DB is restored.
+* Added `patch`, `patchOne` and `upsert` to the comment about the permissions that also allow reading.
+
 ## 0.10.1
 
 * Updated delta-trace-db to 0.10.1. The code of the example has not changed.

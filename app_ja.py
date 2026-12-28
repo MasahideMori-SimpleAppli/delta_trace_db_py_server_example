@@ -8,8 +8,8 @@ from typing import Any, Literal
 
 import uvicorn
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from delta_trace_db import (AndNode, DeltaTraceDatabase, EnumQueryType, FieldMatchesRegex, NotNode, OrNode, Permission,
-                            Query, QueryNode, TransactionQuery, UtilQuery)
+from delta_trace_db import (AndNode, DeltaTraceDatabase, DryRunQuery, EnumQueryType, FieldMatchesRegex, NotNode, OrNode,
+                            Permission, Query, QueryNode, TransactionQuery, UtilQuery)
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, RootModel
@@ -61,7 +61,7 @@ delta_trace_db = DeltaTraceDatabase()
 # ---------------------------
 class QueryRequest(RootModel[dict[str, Any]]):
     """
-    Query または TransactionQuery の JSON 辞書。
+    Query、TransactionQuery、または DryRunQuery の JSON 辞書。
     内容は UtilQuery.convert_from_json で確認します。
     """
 
@@ -99,10 +99,36 @@ class TransactionQueryResultResponse(BaseModel):
     errorMessage: str | None
 
 
+class DryRunResultResponse(BaseModel):
+    """
+    DryRunResult の JSON 辞書。
+    将来の DeltaTraceDB で追加されたフィールドも、そのまま返します。
+    """
+    model_config = ConfigDict(extra="allow")
+
+    className: Literal["DryRunResult"]
+    version: str
+    isSuccess: bool
+
+
 # ---------------------------
 # エンドポイント
 # ---------------------------
-def _is_permitted(query: Query | TransactionQuery, collection_permissions: dict[str, Permission]) -> bool:
+def _queries(query: Query | TransactionQuery | DryRunQuery) -> list[Query]:
+    """
+    中に含まれるすべてのクエリを取得します。
+
+    Args:
+        query: クエリ、トランザクションクエリ、または試し実行
+    Returns:
+        クエリのリスト
+    """
+    if isinstance(query, DryRunQuery):
+        query = query.query
+    return query.queries if isinstance(query, TransactionQuery) else [query]
+
+
+def _is_permitted(query: Query | TransactionQuery | DryRunQuery, collection_permissions: dict[str, Permission]) -> bool:
     """
     すべてのクエリが許可されているかを確認します。
 
@@ -114,8 +140,7 @@ def _is_permitted(query: Query | TransactionQuery, collection_permissions: dict[
     Raises:
         ValueError: merge クエリにパラメータがない場合
     """
-    queries = query.queries if isinstance(query, TransactionQuery) else [query]
-    return all(UtilQuery.check_permissions(q, collection_permissions=collection_permissions) for q in queries)
+    return all(UtilQuery.check_permissions(q, collection_permissions=collection_permissions) for q in _queries(query))
 
 
 def _contains_regex(node: QueryNode | None) -> bool:
@@ -134,7 +159,7 @@ def _contains_regex(node: QueryNode | None) -> bool:
     return isinstance(node, FieldMatchesRegex)
 
 
-def _check_query(query_json: dict[str, Any], query: Query | TransactionQuery) -> None:
+def _check_query(query_json: dict[str, Any], query: Query | TransactionQuery | DryRunQuery) -> None:
     """
     クエリを、実行後にファイルへ保存でき、レスポンスとして返せるかを確認します。
     これがないと、保存できないクエリがDBを変更し、以後のバックアップも失敗します。
@@ -149,8 +174,7 @@ def _check_query(query_json: dict[str, Any], query: Query | TransactionQuery) ->
         RecursionError: ネストが深すぎる場合
     """
     json.dumps(query_json, ensure_ascii=False, allow_nan=False).encode("utf-8")
-    queries = query.queries if isinstance(query, TransactionQuery) else [query]
-    for q in queries:
+    for q in _queries(query):
         if q.add_data is not None and not (isinstance(q.add_data, list) and all(isinstance(i, dict) for i in q.add_data)):
             raise ValueError("addData must be a list of dicts.")
         # TODO (a+)+$ のような正規表現は、サーバーを長時間止めることがあります。
@@ -159,7 +183,7 @@ def _check_query(query_json: dict[str, Any], query: Query | TransactionQuery) ->
             raise ValueError("FieldMatchesRegex is not allowed.")
 
 
-@app.post("/backend", response_model=QueryResultResponse | TransactionQueryResultResponse)
+@app.post("/backend", response_model=QueryResultResponse | TransactionQueryResultResponse | DryRunResultResponse)
 async def backend_db(body: QueryRequest) -> dict[str, Any]:
     """
     フロントエンドから送られたクエリを実行します。
@@ -178,7 +202,7 @@ async def backend_db(body: QueryRequest) -> dict[str, Any]:
     # TODO キーはコレクション名です。書かれていないコレクションへのアクセスは拒否されます。
     # TODO 例えば以下のパーミッションでは、usersへはadd, getAll, searchでアクセスできますが、
     #  clear等は使えず、users2などのコレクションにもアクセスできません。
-    # TODO update、delete、renameField、mask の権限では、コレクションの中身を読むこともできます。
+    # TODO update、delete、renameField、mask、patch、patchOne、upsert の権限では、コレクションの中身を読むこともできます。
     #  読んでもよい利用者にだけ許可してください。
     collection_permissions = {"users": Permission([EnumQueryType.add, EnumQueryType.getAll, EnumQueryType.search])}
 
@@ -188,16 +212,22 @@ async def backend_db(body: QueryRequest) -> dict[str, Any]:
         query = UtilQuery.convert_from_json(query_json)
         _check_query(query_json, query)
         permitted = _is_permitted(query, collection_permissions)
-    except (ValueError, RecursionError):
-        raise HTTPException(status_code=400, detail="Unsupported query.")
+    except (ValueError, RecursionError) as e:
+        # 送った側（AI など）が直せるよう、理由を返します。DBの値は含まれません。
+        reason = str(e).encode("utf-8", "backslashreplace").decode("utf-8")
+        raise HTTPException(status_code=400, detail=f"Unsupported query. {reason}")
     if not permitted:
         # 拒否したクエリも調査のために保存しておきます。
         _save_error_query(query=query_json)
         raise HTTPException(status_code=403, detail="Operation not permitted.")
 
+    if isinstance(query, DryRunQuery):
+        # 試し実行はDBを変更しないので、ログには保存しません。
+        return delta_trace_db.execute_query_object(query, collection_permissions=collection_permissions).to_dict()
+
     # ログを保存できないときにDBを変更しないよう、実行前にログを書き込みます。
     log_path = _write_success_query(query=query_json)
-    result = delta_trace_db.execute_query_object(query=query, collection_permissions=collection_permissions)
+    result = delta_trace_db.execute_query_object(query=query_json, collection_permissions=collection_permissions)
     # 成功した場合のみ、クエリをログとして保存します。
     # TODO クエリの cause はフロントエンドが書いた内容です。監査に使う場合は、
     #  cause.who が認証済みのユーザーと一致するかを確認してください。
@@ -240,6 +270,7 @@ async def _backup_db():
 READ_ONLY_TYPES = {
     EnumQueryType.search, EnumQueryType.searchOne, EnumQueryType.getAll,
     EnumQueryType.count, EnumQueryType.aggregate, EnumQueryType.getKeys,
+    EnumQueryType.getSchema, EnumQueryType.searchText,
 }
 
 TIMESTAMP_FORMAT = "%Y%m%dT%H%M%S%f"

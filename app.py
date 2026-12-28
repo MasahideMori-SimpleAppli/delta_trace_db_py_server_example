@@ -8,8 +8,8 @@ from typing import Any, Literal
 
 import uvicorn
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from delta_trace_db import (AndNode, DeltaTraceDatabase, EnumQueryType, FieldMatchesRegex, NotNode, OrNode, Permission,
-                            Query, QueryNode, TransactionQuery, UtilQuery)
+from delta_trace_db import (AndNode, DeltaTraceDatabase, DryRunQuery, EnumQueryType, FieldMatchesRegex, NotNode, OrNode,
+                            Permission, Query, QueryNode, TransactionQuery, UtilQuery)
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, RootModel
@@ -61,7 +61,7 @@ delta_trace_db = DeltaTraceDatabase()
 # ---------------------------
 class QueryRequest(RootModel[dict[str, Any]]):
     """
-    The JSON dict of a Query or a TransactionQuery.
+    The JSON dict of a Query, a TransactionQuery or a DryRunQuery.
     The contents are checked by UtilQuery.convert_from_json.
     """
 
@@ -99,10 +99,36 @@ class TransactionQueryResultResponse(BaseModel):
     errorMessage: str | None
 
 
+class DryRunResultResponse(BaseModel):
+    """
+    The JSON dict of a DryRunResult.
+    Fields added in future versions of DeltaTraceDB are also returned.
+    """
+    model_config = ConfigDict(extra="allow")
+
+    className: Literal["DryRunResult"]
+    version: str
+    isSuccess: bool
+
+
 # ---------------------------
 # Endpoints
 # ---------------------------
-def _is_permitted(query: Query | TransactionQuery, collection_permissions: dict[str, Permission]) -> bool:
+def _queries(query: Query | TransactionQuery | DryRunQuery) -> list[Query]:
+    """
+    Get all the queries in it.
+
+    Args:
+        query: the query, the transaction query or the dry run
+    Returns:
+        The list of the queries
+    """
+    if isinstance(query, DryRunQuery):
+        query = query.query
+    return query.queries if isinstance(query, TransactionQuery) else [query]
+
+
+def _is_permitted(query: Query | TransactionQuery | DryRunQuery, collection_permissions: dict[str, Permission]) -> bool:
     """
     Check whether all the queries are permitted.
 
@@ -114,8 +140,7 @@ def _is_permitted(query: Query | TransactionQuery, collection_permissions: dict[
     Raises:
         ValueError: if a merge query has no parameters
     """
-    queries = query.queries if isinstance(query, TransactionQuery) else [query]
-    return all(UtilQuery.check_permissions(q, collection_permissions=collection_permissions) for q in queries)
+    return all(UtilQuery.check_permissions(q, collection_permissions=collection_permissions) for q in _queries(query))
 
 
 def _contains_regex(node: QueryNode | None) -> bool:
@@ -134,7 +159,7 @@ def _contains_regex(node: QueryNode | None) -> bool:
     return isinstance(node, FieldMatchesRegex)
 
 
-def _check_query(query_json: dict[str, Any], query: Query | TransactionQuery) -> None:
+def _check_query(query_json: dict[str, Any], query: Query | TransactionQuery | DryRunQuery) -> None:
     """
     Check that the query can be saved as a file and returned as a response after it is executed.
     Without this, a query that cannot be saved changes the DB, and the later backups also fail.
@@ -149,8 +174,7 @@ def _check_query(query_json: dict[str, Any], query: Query | TransactionQuery) ->
         RecursionError: if the query is nested too deeply
     """
     json.dumps(query_json, ensure_ascii=False, allow_nan=False).encode("utf-8")
-    queries = query.queries if isinstance(query, TransactionQuery) else [query]
-    for q in queries:
+    for q in _queries(query):
         if q.add_data is not None and not (isinstance(q.add_data, list) and all(isinstance(i, dict) for i in q.add_data)):
             raise ValueError("addData must be a list of dicts.")
         # TODO A regular expression such as (a+)+$ can block the server for a long time.
@@ -159,7 +183,7 @@ def _check_query(query_json: dict[str, Any], query: Query | TransactionQuery) ->
             raise ValueError("FieldMatchesRegex is not allowed.")
 
 
-@app.post("/backend", response_model=QueryResultResponse | TransactionQueryResultResponse)
+@app.post("/backend", response_model=QueryResultResponse | TransactionQueryResultResponse | DryRunResultResponse)
 async def backend_db(body: QueryRequest) -> dict[str, Any]:
     """
     Execute a query sent from the front end.
@@ -178,8 +202,8 @@ async def backend_db(body: QueryRequest) -> dict[str, Any]:
     # TODO The key is the collection name. Access to collections that are not listed is denied.
     # TODO For example, with the following permissions, access to "users" with add, getAll or search is allowed,
     #  but clear cannot be used, and access to collections like "users2" is denied.
-    # TODO The permissions of update, delete, renameField and mask also allow reading the collection.
-    #  Allow them only for users who are allowed to read it.
+    # TODO The permissions of update, delete, renameField, mask, patch, patchOne and upsert also allow reading
+    #  the collection. Allow them only for users who are allowed to read it.
     collection_permissions = {"users": Permission([EnumQueryType.add, EnumQueryType.getAll, EnumQueryType.search])}
 
     # If verification is fine, restore the query class from the JSON.
@@ -188,16 +212,22 @@ async def backend_db(body: QueryRequest) -> dict[str, Any]:
         query = UtilQuery.convert_from_json(query_json)
         _check_query(query_json, query)
         permitted = _is_permitted(query, collection_permissions)
-    except (ValueError, RecursionError):
-        raise HTTPException(status_code=400, detail="Unsupported query.")
+    except (ValueError, RecursionError) as e:
+        # Return the reason, so that the sender (e.g. an AI) can fix the query. It does not contain values of the DB.
+        reason = str(e).encode("utf-8", "backslashreplace").decode("utf-8")
+        raise HTTPException(status_code=400, detail=f"Unsupported query. {reason}")
     if not permitted:
         # Save rejected queries for investigation.
         _save_error_query(query=query_json)
         raise HTTPException(status_code=403, detail="Operation not permitted.")
 
+    if isinstance(query, DryRunQuery):
+        # A dry run does not change the DB, so it is not saved as a log.
+        return delta_trace_db.execute_query_object(query, collection_permissions=collection_permissions).to_dict()
+
     # Write the log before executing, so that the DB is not changed if the log cannot be saved.
     log_path = _write_success_query(query=query_json)
-    result = delta_trace_db.execute_query_object(query=query, collection_permissions=collection_permissions)
+    result = delta_trace_db.execute_query_object(query=query_json, collection_permissions=collection_permissions)
     # Only if successful, save the query as a log.
     # TODO The cause in the query is written by the front end. If you use it for auditing,
     #  check that cause.who matches the authenticated user.
@@ -240,6 +270,7 @@ async def _backup_db():
 READ_ONLY_TYPES = {
     EnumQueryType.search, EnumQueryType.searchOne, EnumQueryType.getAll,
     EnumQueryType.count, EnumQueryType.aggregate, EnumQueryType.getKeys,
+    EnumQueryType.getSchema, EnumQueryType.searchText,
 }
 
 TIMESTAMP_FORMAT = "%Y%m%dT%H%M%S%f"
