@@ -171,12 +171,18 @@ def _check_query(query_json: dict[str, Any], query: Query | TransactionQuery | D
     Raises:
         ValueError: 不正な文字、to_dict で変換されていない NaN や Infinity、辞書ではない要素、
             または正規表現が含まれている場合
+        TypeError: to_dict で変換される値の型が正しくない場合
         RecursionError: ネストが深すぎる場合
     """
     json.dumps(query_json, ensure_ascii=False, allow_nan=False).encode("utf-8")
     for q in _queries(query):
         if q.add_data is not None and not (isinstance(q.add_data, list) and all(isinstance(i, dict) for i in q.add_data)):
             raise ValueError("addData must be a list of dicts.")
+        if q.mask_fields is not None and not isinstance(q.mask_fields, list):
+            raise ValueError("maskFields must be a list.")
+        if q.with_warnings:
+            # withWarnings を付けると実行後に to_dict が呼ばれるため、DB を変更する前に失敗しないことを確認します。
+            q.to_dict()
         # TODO (a+)+$ のような正規表現は、サーバーを長時間止めることがあります。
         #  すべての利用者を信頼できる場合にだけ、この確認を外してください。
         if _contains_regex(q.query_node):
@@ -212,7 +218,7 @@ async def backend_db(body: QueryRequest) -> dict[str, Any]:
         query = UtilQuery.convert_from_json(query_json)
         _check_query(query_json, query)
         permitted = _is_permitted(query, collection_permissions)
-    except (ValueError, RecursionError) as e:
+    except (TypeError, ValueError, RecursionError) as e:
         # 送った側（AI など）が直せるよう、理由を返します。DBの値は含まれません。
         reason = str(e).encode("utf-8", "backslashreplace").decode("utf-8")
         raise HTTPException(status_code=400, detail=f"Unsupported query. {reason}")

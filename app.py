@@ -171,12 +171,18 @@ def _check_query(query_json: dict[str, Any], query: Query | TransactionQuery | D
     Raises:
         ValueError: if the query has an invalid character, NaN or Infinity that was not converted by to_dict,
             an item that is not a dict, or a regular expression
+        TypeError: if a value that is converted by to_dict has a wrong type
         RecursionError: if the query is nested too deeply
     """
     json.dumps(query_json, ensure_ascii=False, allow_nan=False).encode("utf-8")
     for q in _queries(query):
         if q.add_data is not None and not (isinstance(q.add_data, list) and all(isinstance(i, dict) for i in q.add_data)):
             raise ValueError("addData must be a list of dicts.")
+        if q.mask_fields is not None and not isinstance(q.mask_fields, list):
+            raise ValueError("maskFields must be a list.")
+        if q.with_warnings:
+            # With withWarnings, to_dict is called after the execution, so check that it does not fail before the DB is changed.
+            q.to_dict()
         # TODO A regular expression such as (a+)+$ can block the server for a long time.
         #  Remove this check only if all the users are trusted.
         if _contains_regex(q.query_node):
@@ -212,7 +218,7 @@ async def backend_db(body: QueryRequest) -> dict[str, Any]:
         query = UtilQuery.convert_from_json(query_json)
         _check_query(query_json, query)
         permitted = _is_permitted(query, collection_permissions)
-    except (ValueError, RecursionError) as e:
+    except (TypeError, ValueError, RecursionError) as e:
         # Return the reason, so that the sender (e.g. an AI) can fix the query. It does not contain values of the DB.
         reason = str(e).encode("utf-8", "backslashreplace").decode("utf-8")
         raise HTTPException(status_code=400, detail=f"Unsupported query. {reason}")
