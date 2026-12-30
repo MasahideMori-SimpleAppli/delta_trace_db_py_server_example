@@ -1,3 +1,7 @@
+## 0.11.4
+
+* Updated delta-trace-db to 0.11.4. The code of the example has not changed.
+
 ## 0.11.3
 
 * Updated delta-trace-db to 0.11.3. The code of the example has not changed.
