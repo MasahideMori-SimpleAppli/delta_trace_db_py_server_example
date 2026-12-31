@@ -1,3 +1,10 @@
+## 0.12.0
+
+* Updated delta-trace-db to 0.12.0. The code of the example has not changed.
+* delta-trace-db 0.12.0 refuses values of a wrong kind in queries (e.g. `"returnData": "false"`), which earlier versions accepted.
+  If such queries were saved after the latest backup, the server does not start.
+  Make a backup with the old version just before updating. The steps are in the README.
+
 ## 0.11.4
 
 * Updated delta-trace-db to 0.11.4. The code of the example has not changed.
